@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       website:
-        description: "Website URL (authorized website)"
+        description: "Website URL"
         required: true
         type: string
 
@@ -15,10 +15,10 @@ permissions:
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Python
@@ -31,238 +31,17 @@ jobs:
           pip install playwright
           python -m playwright install --with-deps chromium
 
-      - name: Create Analyzer
-        run: |
-          cat > analyzer.py <<'PY'
-          import asyncio
-          import json
-          import csv
-          import re
-          import os
-          from urllib.parse import urlparse, urljoin, urlunparse
-          from collections import Counter
-          from playwright.async_api import async_playwright
-
-          START_URL = os.environ["TARGET_URL"]
-          MAX_PAGES = 20
-
-          requests_data = []
-          visited = set()
-          pages = []
-          domains = set()
-
-          MEDIA_EXT = (
-              ".mp3", ".m4a", ".aac", ".ogg",
-              ".wav", ".flac", ".mp4", ".webm",
-              ".m3u8", ".mpd"
-          )
-
-          def safe_url(url):
-              p = urlparse(url)
-              # Remove query values to avoid exposing tokens.
-              return urlunparse((
-                  p.scheme, p.netloc, p.path,
-                  "", "", ""
-              ))
-
-          def same_origin(a, b):
-              return urlparse(a).netloc == urlparse(b).netloc
-
-          async def main():
-              async with async_playwright() as p:
-                  browser = await p.chromium.launch(
-                      headless=True
-                  )
-
-                  context = await browser.new_context(
-                      ignore_https_errors=False
-                  )
-
-                  page = await context.new_page()
-
-                  async def on_request(req):
-                      try:
-                          u = req.url
-                          if not u.startswith(("http://", "https://")):
-                              return
-
-                          item = {
-                              "url": safe_url(u),
-                              "method": req.method,
-                              "resource_type": req.resource_type,
-                              "page": safe_url(page.url),
-                              "status": None,
-                              "content_type": None,
-                              "size": None
-                          }
-
-                          requests_data.append(item)
-                          domains.add(urlparse(u).netloc)
-
-                          req._analyzer_item = item
-                      except Exception:
-                          pass
-
-                  async def on_response(res):
-                      try:
-                          req = res.request
-                          item = getattr(
-                              req, "_analyzer_item", None
-                          )
-
-                          if item:
-                              item["status"] = res.status
-                              headers = await res.all_headers()
-                              item["content_type"] = (
-                                  headers.get("content-type", "")
-                              )
-                              item["size"] = headers.get(
-                                  "content-length"
-                              )
-                      except Exception:
-                          pass
-
-                  page.on("request", on_request)
-                  page.on("response", on_response)
-
-                  queue = [START_URL]
-
-                  while queue and len(visited) < MAX_PAGES:
-                      url = queue.pop(0)
-
-                      if url in visited:
-                          continue
-
-                      if not same_origin(START_URL, url):
-                          continue
-
-                      visited.add(url)
-                      print("Analyzing:", safe_url(url))
-
-                      try:
-                          await page.goto(
-                              url,
-                              wait_until="domcontentloaded",
-                              timeout=45000
-                          )
-
-                          await page.wait_for_timeout(5000)
-
-                          title = await page.title()
-
-                          links = await page.locator(
-                              "a[href]"
-                          ).evaluate_all(
-                              """els => els.map(
-                                e => e.href
-                              )"""
-                          )
-
-                          pages.append({
-                              "url": safe_url(url),
-                              "title": title
-                          })
-
-                          for link in links:
-                              if (
-                                  same_origin(START_URL, link)
-                                  and link not in visited
-                                  and link not in queue
-                              ):
-                                  queue.append(link)
-
-                      except Exception as e:
-                          print("Page error:", str(e)[:200])
-
-                  await browser.close()
-
-          asyncio.run(main())
-
-          # Classify captured resources.
-          media = []
-          apis = []
-
-          for item in requests_data:
-              url = item["url"].lower()
-              ctype = (item["content_type"] or "").lower()
-              rtype = item["resource_type"]
-
-              if (
-                  rtype in ("media",)
-                  or any(url.endswith(x) for x in MEDIA_EXT)
-                  or ctype.startswith(("audio/", "video/"))
-                  or "mpegurl" in ctype
-                  or "dash+xml" in ctype
-              ):
-                  media.append(item)
-
-              if (
-                  rtype in ("xhr", "fetch")
-                  or "json" in ctype
-              ):
-                  apis.append(item)
-
-          report = {
-              "website": safe_url(START_URL),
-              "pages_visited": pages,
-              "total_requests": len(requests_data),
-              "unique_domains": sorted(domains),
-              "api_requests": apis,
-              "media_resources": media,
-              "all_requests": requests_data
-          }
-
-          os.makedirs("report", exist_ok=True)
-
-          with open(
-              "report/analysis.json", "w"
-          ) as f:
-              json.dump(report, f, indent=2)
-
-          with open(
-              "report/api-list.csv", "w", newline=""
-          ) as f:
-              w = csv.DictWriter(
-                  f,
-                  fieldnames=[
-                      "url", "method", "status",
-                      "resource_type", "content_type", "page"
-                  ]
-              )
-              w.writeheader()
-              w.writerows(apis)
-
-          with open(
-              "report/media-list.csv", "w", newline=""
-          ) as f:
-              w = csv.DictWriter(
-                  f,
-                  fieldnames=[
-                      "url", "resource_type",
-                      "content_type", "status", "page"
-                  ]
-              )
-              w.writeheader()
-              w.writerows(media)
-
-          print("Analysis completed!")
-          print("Pages:", len(pages))
-          print("Requests:", len(requests_data))
-          print("API calls:", len(apis))
-          print("Media resources:", len(media))
-          PY
-
-      - name: Run Website Analyzer
+      - name: Run Analyzer
         env:
           TARGET_URL: ${{ inputs.website }}
         run: |
           python analyzer.py
 
-      - name: Upload Analysis Report
+      - name: Upload Analysis Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: website-analysis-report
+          name: website-intelligence-report
           path: report/
           if-no-files-found: warn
           retention-days: 7
