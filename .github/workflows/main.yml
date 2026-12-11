@@ -1,11 +1,10 @@
-
 name: Website Intelligence Analyzer
 
 on:
   workflow_dispatch:
     inputs:
       website:
-        description: "Website URL"
+        description: "Website URL to analyze"
         required: true
         type: string
 
@@ -18,18 +17,305 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Dependencies
+      - name: Install Browser
         run: |
           pip install playwright
           python -m playwright install --with-deps chromium
+
+      - name: Create Analyzer
+        shell: bash
+        run: |
+          cat > analyzer.py <<'PY'
+          import asyncio
+          import json
+          import csv
+          import os
+          import ipaddress
+          import socket
+          from urllib.parse import urlparse, urlunparse
+          from playwright.async_api import async_playwright
+
+          START_URL = os.environ["TARGET_URL"].strip()
+          MAX_PAGES = 30
+          OUTPUT = "report"
+
+          MEDIA_EXTENSIONS = (
+              ".mp3", ".m4a", ".aac", ".ogg",
+              ".wav", ".flac", ".mp4", ".webm",
+              ".m3u8", ".mpd"
+          )
+
+          requests_data = []
+          pages_data = []
+          domains = set()
+          visited = set()
+          errors = []
+          request_items = {}
+
+          def normalize_url(url):
+              try:
+                  p = urlparse(url)
+                  if p.scheme not in ("http", "https"):
+                      return None
+                  return urlunparse((
+                      p.scheme, p.netloc, p.path, "", "", ""
+                  ))
+              except Exception:
+                  return None
+
+          def validate_target(url):
+              p = urlparse(url)
+
+              if p.scheme not in ("http", "https"):
+                  raise ValueError("Only HTTP/HTTPS allowed")
+
+              if not p.hostname or p.username or p.password:
+                  raise ValueError("Invalid URL")
+
+              addresses = socket.getaddrinfo(
+                  p.hostname, None, type=socket.SOCK_STREAM
+              )
+
+              for address in addresses:
+                  ip = ipaddress.ip_address(address[4][0])
+                  if not ip.is_global:
+                      raise ValueError(
+                          "Private/local network targets are blocked"
+                      )
+
+          def classify(item):
+              url = item["url"].lower()
+              ctype = (item.get("content_type") or "").lower()
+              rtype = item.get("resource_type", "")
+
+              path = urlparse(url).path
+
+              if (
+                  rtype == "media"
+                  or path.endswith(MEDIA_EXTENSIONS)
+                  or ctype.startswith(("audio/", "video/"))
+                  or "mpegurl" in ctype
+                  or "dash+xml" in ctype
+              ):
+                  return "media"
+
+              if rtype in ("xhr", "fetch") or "json" in ctype:
+                  return "api"
+
+              return "other"
+
+          async def main():
+              validate_target(START_URL)
+
+              origin = urlparse(START_URL).netloc.lower()
+
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch(headless=True)
+
+                  context = await browser.new_context(
+                      ignore_https_errors=False
+                  )
+
+                  page = await context.new_page()
+                  current_page = {"url": START_URL}
+
+                  async def on_request(req):
+                      try:
+                          safe = normalize_url(req.url)
+                          if not safe:
+                              return
+
+                          item = {
+                              "url": safe,
+                              "method": req.method,
+                              "resource_type": req.resource_type,
+                              "page": current_page["url"],
+                              "status": None,
+                              "content_type": None,
+                              "size": None
+                          }
+
+                          requests_data.append(item)
+                          domains.add(urlparse(safe).netloc)
+                          request_items[id(req)] = item
+
+                      except Exception as e:
+                          errors.append(str(e))
+
+                  async def on_response(res):
+                      try:
+                          item = request_items.get(
+                              id(res.request)
+                          )
+
+                          if not item:
+                              return
+
+                          item["status"] = res.status
+                          headers = await res.all_headers()
+
+                          item["content_type"] = headers.get(
+                              "content-type", ""
+                          )
+
+                          item["size"] = headers.get(
+                              "content-length"
+                          )
+
+                      except Exception:
+                          pass
+
+                  page.on("request", on_request)
+                  page.on("response", on_response)
+
+                  queue = [START_URL]
+
+                  while queue and len(visited) < MAX_PAGES:
+                      url = queue.pop(0)
+                      safe = normalize_url(url)
+
+                      if not safe or safe in visited:
+                          continue
+
+                      if urlparse(safe).netloc.lower() != origin:
+                          continue
+
+                      visited.add(safe)
+                      current_page["url"] = safe
+
+                      print("Analyzing:", safe)
+
+                      try:
+                          response = await page.goto(
+                              url,
+                              wait_until="domcontentloaded",
+                              timeout=45000
+                          )
+
+                          await page.wait_for_timeout(4000)
+
+                          title = await page.title()
+
+                          pages_data.append({
+                              "url": safe,
+                              "title": title,
+                              "status": (
+                                  response.status if response else None
+                              )
+                          })
+
+                          links = await page.locator(
+                              "a[href]"
+                          ).evaluate_all(
+                              "els => els.map(e => e.href)"
+                          )
+
+                          for link in links:
+                              target = normalize_url(link)
+
+                              if (
+                                  target
+                                  and urlparse(target).netloc.lower() == origin
+                                  and target not in visited
+                                  and target not in queue
+                              ):
+                                  queue.append(target)
+
+                      except Exception as e:
+                          errors.append({
+                              "page": safe,
+                              "error": str(e)[:300]
+                          })
+
+                          print("Page error:", str(e)[:200])
+
+                  await browser.close()
+
+          def generate_reports():
+              os.makedirs(OUTPUT, exist_ok=True)
+
+              for item in requests_data:
+                  item["classification"] = classify(item)
+
+              apis = [
+                  x for x in requests_data
+                  if x["classification"] == "api"
+              ]
+
+              media = [
+                  x for x in requests_data
+                  if x["classification"] == "media"
+              ]
+
+              external = sorted(
+                  domains - {urlparse(START_URL).netloc}
+              )
+
+              report = {
+                  "website": normalize_url(START_URL),
+                  "summary": {
+                      "pages": len(pages_data),
+                      "requests": len(requests_data),
+                      "api_calls": len(apis),
+                      "media_resources": len(media),
+                      "domains": len(domains)
+                  },
+                  "pages": pages_data,
+                  "domains": sorted(domains),
+                  "external_domains": external,
+                  "api_requests": apis,
+                  "media_resources": media,
+                  "all_requests": requests_data,
+                  "errors": errors
+              }
+
+              with open(
+                  f"{OUTPUT}/analysis.json",
+                  "w", encoding="utf-8"
+              ) as f:
+                  json.dump(
+                      report, f, indent=2, ensure_ascii=False
+                  )
+
+              fields = [
+                  "url", "method", "status",
+                  "resource_type", "content_type",
+                  "size", "page", "classification"
+              ]
+
+              for filename, data in [
+                  ("api-list.csv", apis),
+                  ("media-list.csv", media),
+                  ("all-requests.csv", requests_data)
+              ]:
+                  with open(
+                      f"{OUTPUT}/{filename}",
+                      "w", newline="", encoding="utf-8"
+                  ) as f:
+                      writer = csv.DictWriter(
+                          f,
+                          fieldnames=fields,
+                          extrasaction="ignore"
+                      )
+                      writer.writeheader()
+                      writer.writerows(data)
+
+              print("\n===== ANALYSIS COMPLETE =====")
+              print("Pages:", len(pages_data))
+              print("Requests:", len(requests_data))
+              print("API calls:", len(apis))
+              print("Media:", len(media))
+              print("Domains:", len(domains))
+
+          if __name__ == "__main__":
+              asyncio.run(main())
+              generate_reports()
+          PY
 
       - name: Run Analyzer
         env:
@@ -37,11 +323,11 @@ jobs:
         run: |
           python analyzer.py
 
-      - name: Upload Analysis Reports
+      - name: Upload Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: website-intelligence-report
+          name: website-analysis-report
           path: report/
           if-no-files-found: warn
           retention-days: 7
